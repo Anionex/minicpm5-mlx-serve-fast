@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+.zig-toolchain/
+mlx-serve-plugin-kit-26.11.2/
+mlx-serve-plugin-kit-26.11.2.tar.gz
+.venv/
+__pycache__/
+.DS_Store
+*.dylib
+*.safetensors
+/fast-*.json

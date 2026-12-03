@@ -1,0 +1,8 @@
+.{
+    .name = .minicpm5_greedy,
+    .version = "0.24.0",
+    .fingerprint = 0x7c2af68faf8241a9,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../mlx-serve-plugin-kit-26.11.2" } },
+    .paths = .{ "affine.metal", "build.zig", "build.zig.zon", "compact-layout.zig", "compact.metal", "config.zig", "down.metal", "experts.zig", "head-compact.metal", "head.metal", "head.zig", "headrow.metal", "pack-head.metal", "paired.metal", "plugin.zig", "qk-rope.metal", "rope.zig", "scout.zig", "seedk.metal" },
+}
