@@ -13,6 +13,8 @@ Apple M5 Pro，16 核 GPU，48 GB 统一内存。单请求、短提示、关闭�
 
 [原始数据与测速条件](benchmarks/m5-pro.json)包含各轮文本、输入 token、首 token 延迟和速度。
 
+同一台机器在 v0.25.0 和 2,560 分块下，8,192 token 冷预填充实测为 1,281 token/s，约 24K token 的四轮测试为 954–1,055 token/s。一条 24,583 token 的合成请求命中 24,576 token，端到端耗时从冷跑的 23.96 秒降到 0.40 秒。两次请求各生成 12 token，输出一致。
+
 ## 编译和安装
 
 需要 Apple Silicon Mac、MLX-Serve 26.11.2、Zig 0.17.0 和 [uv](https://docs.astral.sh/uv/)。先在 MLX-Serve 设置中开启外部插件。在仓库根目录运行：
@@ -47,7 +49,9 @@ uv run --python 3.12 --with mlx==0.32.5 python prepare-fast-model.py "$source" "
 ./serve-fast.sh
 ```
 
-本地 API 为 `http://127.0.0.1:19787/v1`，模型 ID 为 `MiniCPM5-15B-A2.5B-4bit-Fast`。启动器默认上下文上限为 524,288 token，实际可处理长度受可用内存制约。[实测](benchmarks/m5-pro.json)使用 2,048 上下文窗口和短提示。可通过 `MINICPM5_CTX` 和 `MINICPM5_PORT` 调整。
+本地 API 为 `http://127.0.0.1:19787/v1`，模型 ID 为 `MiniCPM5-15B-A2.5B-4bit-Fast`。启动器的默认上下文上限为 524,288 token，预填充分块为 2,560 token，实际可处理长度受可用内存制约。[解码实测](benchmarks/m5-pro.json)使用 2,048 上下文窗口和短提示。可通过 `MINICPM5_CTX`、`MINICPM5_PORT` 和 `MINICPM5_PREFILL_CHUNK` 调整参数。内存余量较少时可降低预填充分块大小。
+
+插件在 GPU 内存中保留最近一条 512 到 32,768 token 的纯文本提示对应的 KV，并按原始 token ID 查找下一轮的相同前缀。短请求不替换这条缓存。命中数量通过 API 的 `usage.prompt_tokens_details.cached_tokens` 返回。设置 `MINICPM5_PREFIX_CACHE=0` 可禁用插件的跨请求缓存。
 
 ```sh
 curl -fsS http://127.0.0.1:19787/v1/chat/completions \

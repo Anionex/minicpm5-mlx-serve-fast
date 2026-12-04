@@ -6,7 +6,7 @@ const abi = kit.abi.plugin;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.24.0";
+pub const version = "0.25.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "minicpm5_greedy",
@@ -42,9 +42,12 @@ const RopeKernel = @import("rope.zig").Kernel;
 const Layout = @import("compact-layout.zig").Layout;
 const HeadKernel = @import("head.zig").Kernel;
 const Scout = @import("scout.zig");
-const Slot = struct { kv: []Kv };
+const Slot = struct { kv: []Kv, prompt: []const u32 = &.{} };
+const Prefix = struct { kv: []Kv, tokens: []const u32 };
+const min_cached_tokens = 512;
+const max_cached_tokens = 32 * 1024;
 const Kv = struct { k: A = .{}, v: A = .{} };
-const Model = struct { slots: std.AutoHashMapUnmanaged(u32, Slot) = .empty, scout: ?Scout.Weights = null, rope_kernel: ?RopeKernel = null, compact_head: ?Layout = null, pair: ?Kernel = null, down: ?Kernel = null, heads: [8]?HeadKernel = @splat(null), cfg: config.Config, caps: abi.Caps, stream: c.mlx_stream, embed: A = .{}, norm: A = .{}, head: A = .{}, scale: A = .{}, layers: []Layer, observed: u64 = 0 };
+const Model = struct { slots: std.AutoHashMapUnmanaged(u32, Slot) = .empty, prefix: ?Prefix = null, scout: ?Scout.Weights = null, rope_kernel: ?RopeKernel = null, compact_head: ?Layout = null, pair: ?Kernel = null, down: ?Kernel = null, heads: [8]?HeadKernel = @splat(null), cfg: config.Config, caps: abi.Caps, stream: c.mlx_stream, embed: A = .{}, norm: A = .{}, head: A = .{}, scale: A = .{}, layers: []Layer, observed: u64 = 0 };
 
 fn trunkWeight(ptr: *anyopaque, kind: abi.TrunkWeight, out: *kit.abi.quant.Weight) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(ptr));
@@ -235,6 +238,7 @@ fn unload(ptr: *anyopaque) callconv(.c) void {
     var slot_it = m.slots.valueIterator();
     while (slot_it.next()) |slot| freeSlot(slot.*);
     m.slots.deinit(gpa);
+    if (m.prefix) |prefix| freePrefix(prefix);
     if (m.scout) |w| w.deinit();
     if (m.pair) |p1| p1.deinit();
     if (m.down) |p2| p2.deinit();
@@ -395,6 +399,17 @@ fn run(m: *Model, f: *const abi.Forward, ops: *const abi.CacheOps, out: *abi.For
         out.logits = Graph.out(try g.op(c.mlx_astype, .{ projected, c.MLX_FLOAT32 }));
     }
     if (f.want_hidden) out.hidden = Graph.out(h);
+    for (f.positions.slice(), 0..) |pos, i| {
+        if (f.slots.len <= i) continue;
+        const slot = m.slots.getPtr(f.slots.slice()[i]) orelse continue;
+        if (slot.prompt.len != 0 and pos + f.rows == slot.prompt.len) {
+            // This point precedes any generated token. Later decode appends must not
+            // change the saved prompt, even if generation fails or is cancelled.
+            savePrefix(m, slot) catch {};
+            gpa.free(slot.prompt);
+            slot.prompt = &.{};
+        }
+    }
 }
 
 /// One slot's rows through the trunk: the final-normed hidden `[rows, hidden]`.
@@ -643,12 +658,50 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
     }) };
 }
 
-fn freeSlot(s: Slot) void {
-    for (s.kv) |kv| {
+fn freeKv(entries: []Kv) void {
+    for (entries) |kv| {
         freeWeights(kv.k);
         freeWeights(kv.v);
     }
-    gpa.free(s.kv);
+    gpa.free(entries);
+}
+fn freeSlot(s: Slot) void {
+    freeKv(s.kv);
+    gpa.free(s.prompt);
+}
+fn freePrefix(prefix: Prefix) void {
+    freeKv(prefix.kv);
+    gpa.free(prefix.tokens);
+}
+fn refArray(source: A) !A {
+    var copy = c.mlx_array_new();
+    errdefer freeWeights(copy);
+    if (c.mlx_array_set(&copy, source) != 0) return error.CacheReference;
+    return copy;
+}
+fn copyKv(destination: []Kv, source: []const Kv) !void {
+    for (destination, source) |*dst, src| {
+        dst.k = try refArray(src.k);
+        dst.v = try refArray(src.v);
+    }
+}
+fn savePrefix(m: *Model, slot: *Slot) !void {
+    const tokens = try gpa.dupe(u32, slot.prompt);
+    errdefer gpa.free(tokens);
+    const kv = try gpa.alloc(Kv, slot.kv.len);
+    @memset(kv, .{});
+    errdefer freeKv(kv);
+    try copyKv(kv, slot.kv);
+    var buffers: [512]A = undefined;
+    for (kv, 0..) |entry, i| {
+        buffers[2 * i] = entry.k;
+        buffers[2 * i + 1] = entry.v;
+    }
+    const arrays = c.mlx_vector_array_new_data(&buffers, 2 * kv.len);
+    defer _ = c.mlx_vector_array_free(arrays);
+    if (c.mlx_eval(arrays) != 0) return error.PrefixEvaluation;
+    if (m.prefix) |old| freePrefix(old);
+    m.prefix = .{ .kv = kv, .tokens = tokens };
 }
 fn releaseSlot(mp: *anyopaque, id: u32) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -669,18 +722,56 @@ fn activate(mp: *anyopaque, id: u32) callconv(.c) Verdict {
     _ = acquire(m, id) catch return Verdict.refuse(.failed, "out of memory");
     return .ok;
 }
-fn resumePrompt(mp: *anyopaque, id: u32, _: abi.Span(u32), _: abi.Array) callconv(.c) u64 {
+fn matchingPrefix(cached: []const u32, prompt: []const u32) usize {
+    // The engine needs the last token of the new prompt to produce logits.
+    const limit = @min(cached.len, prompt.len -| 1);
+    for (cached[0..limit], prompt[0..limit], 0..) |a, b, i| {
+        if (a != b) return i;
+    }
+    return limit;
+}
+fn resumePrompt(mp: *anyopaque, id: u32, ids: abi.Span(u32), media: abi.Array) callconv(.c) u64 {
     releaseSlot(mp, id);
-    return 0;
+    if (media.ctx != null) return 0;
+    if (std.c.getenv("MINICPM5_PREFIX_CACHE")) |flag| {
+        if (std.mem.eql(u8, std.mem.span(flag), "0")) return 0;
+    }
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const prompt = ids.slice();
+    if (prompt.len < min_cached_tokens) return 0;
+    const slot = acquire(m, id) catch return 0;
+    if (prompt.len <= max_cached_tokens) {
+        slot.prompt = gpa.dupe(u32, prompt) catch &.{};
+    }
+    const prefix = m.prefix orelse return 0;
+    const matched = matchingPrefix(prefix.tokens, prompt);
+    if (matched < min_cached_tokens) {
+        m.prefix = null;
+        freePrefix(prefix);
+        return 0;
+    }
+    copyKv(slot.kv, prefix.kv) catch {
+        for (slot.kv) |*entry| {
+            freeWeights(entry.*);
+            entry.* = .{};
+        }
+        return 0;
+    };
+    return matched;
 }
 fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
-    var total: u64 = 0;
+    var total = if (m.prefix) |prefix| kvBytes(prefix.kv) else 0;
     var it = m.slots.valueIterator();
-    while (it.next()) |slot| for (slot.kv) |kv| {
+    while (it.next()) |slot| total += kvBytes(slot.kv);
+    return total;
+}
+fn kvBytes(entries: []const Kv) u64 {
+    var total: u64 = 0;
+    for (entries) |kv| {
         if (kv.k.ctx != null) total += c.mlx_array_nbytes(kv.k);
         if (kv.v.ctx != null) total += c.mlx_array_nbytes(kv.v);
-    };
+    }
     return total;
 }
 fn appendKv(g: *Graph, saved: *A, new: A, pos: c_int) !A {

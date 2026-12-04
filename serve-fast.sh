@@ -8,5 +8,5 @@ case "${1:-scout}" in
     *) echo 'Usage: serve-fast.sh [scout|full]' >&2; exit 2 ;;
 esac
 exec "$engine" --model "$model" --serve --host 127.0.0.1 --port "${MINICPM5_PORT:-19787}" \
-    --ctx-size "${MINICPM5_CTX:-524288}" --prefill-chunk 64 --os-reserve-gib 3 \
+    --ctx-size "${MINICPM5_CTX:-524288}" --prefill-chunk "${MINICPM5_PREFILL_CHUNK:-2560}" --os-reserve-gib 3 \
     --no-drafter "$mode" --no-pld --no-prefix-cache-ram
